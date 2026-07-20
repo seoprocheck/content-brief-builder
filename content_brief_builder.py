@@ -31,6 +31,33 @@ from html.parser import HTMLParser
 UA = "content-brief-builder/1.0 (+https://github.com/seoprocheck/content-brief-builder)"
 CHROME_TAGS = {"script", "style", "nav", "header", "footer", "aside", "form",
                "noscript", "svg", "template", "button", "select"}
+
+# Tag-based detection alone is not enough: most CMS themes build their menus,
+# related-post rails and share bars out of plain <div>s. Measured on a real
+# WordPress site that leaked ~340 nav links and ~260 menu list items into every
+# page's "content" counts.
+CHROME_CONTAINERS = {"div", "section", "ul", "ol", "aside", "span", "table"}
+CHROME_HINT = re.compile(
+    r"(^|[-_ ])("
+    r"nav(bar|igation)?|(sub|main|primary|top)?menu|breadcrumbs?|pagination|pager|"
+    r"sidebar|widgets?|footer|(site|global|page|main)[-_]header|masthead|banner|"
+    r"related|recirc|share|social|subscribe|newsletter|cookie|consent|promo|popup|"
+    r"modal|offcanvas|drawer|comments?|disqus|toc|tableofcontents|skip|screen-reader"
+    r")([-_ ]|$)", re.I)
+VOID_TAGS = {"br", "hr", "img", "input", "meta", "link", "source", "track", "wbr",
+             "col", "area", "base", "embed", "param"}
+
+
+def is_chrome_attrs(attrs):
+    """Site chrome by class/id/role. Deliberately does NOT match entry-header or
+    post-header — those hold the H1 on most themes."""
+    blob = " ".join(filter(None, (attrs.get("class"), attrs.get("id"), attrs.get("role"))))
+    if not blob:
+        return False
+    if attrs.get("role") in ("navigation", "banner", "contentinfo", "complementary", "search"):
+        return True
+    return bool(CHROME_HINT.search(blob))
+
 BLOCK_TAGS = {"p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th",
               "blockquote", "figcaption", "dd", "dt"}
 HEADING_TAGS = {"h1", "h2", "h3", "h4"}
@@ -56,6 +83,7 @@ class BriefParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.chrome = 0
+        self._stack = []
         self.title = ""
         self._in_title = False
         self.headings = []          # (level, text)
@@ -74,9 +102,16 @@ class BriefParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
+        chrome = False
         if tag in CHROME_TAGS:
             if tag == "script" and (a.get("type") or "").lower() == "application/ld+json":
                 self._in_jsonld = True
+            chrome = True
+        elif tag in CHROME_CONTAINERS and is_chrome_attrs(a):
+            chrome = True
+        if tag not in VOID_TAGS:
+            self._stack.append((tag, chrome))
+        if chrome:
             self.chrome += 1
             return
         if tag == "title":
@@ -99,10 +134,21 @@ class BriefParser(HTMLParser):
             self._flush()
 
     def handle_endtag(self, tag):
-        if tag in CHROME_TAGS:
-            if tag == "script" and self._in_jsonld:
-                self._absorb()
-            self.chrome = max(0, self.chrome - 1)
+        if tag == "script" and self._in_jsonld:
+            self._absorb()
+        # Unwind to the matching open tag, clearing chrome for everything popped.
+        # Themes leave tags unclosed constantly; without unwinding, one stray
+        # </div> permanently mis-tracks whether we are inside chrome.
+        closed_chrome = False
+        if any(t == tag for t, _ in self._stack):
+            while self._stack:
+                t, was_chrome = self._stack.pop()
+                if was_chrome:
+                    self.chrome = max(0, self.chrome - 1)
+                    closed_chrome = True
+                if t == tag:
+                    break
+        if closed_chrome or tag in CHROME_TAGS:
             return
         if tag == "title":
             self._in_title = False
@@ -268,9 +314,23 @@ def cluster_topics(pages):
     section. Tokens appearing in more than half the headings are dropped before
     comparison, leaving only what actually distinguishes one section from another.
     """
+    # Drop template headings before clustering. A heading whose wording is
+    # byte-identical across nearly every page is a newsletter box or an About
+    # rail, not a topic — genuine consensus varies in phrasing, which is exactly
+    # why the clustering below has to be fuzzy in the first place.
+    n_pages = len(pages)
+    exact = Counter()
+    for p in pages:
+        for _, h in set(p["outline"]):
+            exact[" ".join(h.lower().split())] += 1
+    template = {t for t, c in exact.items()
+                if n_pages >= 3 and c >= max(3, int(round(0.8 * n_pages)))}
+
     items = []
     for p in pages:
         for lvl, h in p["outline"]:
+            if " ".join(h.lower().split()) in template:
+                continue
             k = topic_key(h)
             if k:
                 items.append({"url": p["url"], "heading": h, "key": k, "level": lvl})
@@ -550,6 +610,21 @@ def selftest():
                   "list_items": 0, "schema_types": [], "title": "", "headings": [], "h1": ""}]
     ok("shared head term alone does not merge topics",
        all(g["pages"] == 1 for g in cluster_topics(same_head)))
+
+    # Template headings must not become table stakes. Real consensus varies in
+    # wording; a newsletter box is byte-identical on every page.
+    tmpl = []
+    for i in range(4):
+        tmpl.append({"url": "/t%d" % i,
+                     "outline": [(2, "Subscribe to our newsletter!"),
+                                 (2, "Flow rate after %d months" % i)],
+                     "text": "", "words": 0, "questions": [], "images": 0, "tables": 0,
+                     "lists": 0, "list_items": 0, "schema_types": [], "title": "",
+                     "headings": [], "h1": ""})
+    labels = [g["label"] for g in cluster_topics(tmpl)]
+    ok("identical template heading dropped",
+       not any("newsletter" in l.lower() for l in labels))
+    ok("varied real headings survive", any("flow rate" in l.lower() for l in labels))
 
     class A:
         questions = 10

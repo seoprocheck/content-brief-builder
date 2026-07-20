@@ -84,6 +84,12 @@ Grouping headings across sites is the whole game, and the naive version fails in
 
 ## Reading the output honestly
 
+**Template headings are dropped.** A heading whose wording is byte-identical across nearly every page — "Subscribe to our newsletter!", "About us" — is furniture, not a topic. Genuine consensus varies in phrasing, which is why the clustering is fuzzy in the first place.
+
+
+**Chrome is detected by class, not just by tag.** Most CMS themes build menus, related-post rails and share bars out of plain `<div>`s rather than `<nav>`. Tested against a live WordPress site, tag-only detection counted **341 "content" links and 261 list items on every page** — identical figures across pages, which is the signature of template markup. Class/id/role detection brings that to 37 links and 3–12 list items. `entry-header` and `post-header` are deliberately *not* treated as chrome, because that is where most themes put the H1.
+
+
 **It matches words, not meaning.** "Maintenance and freezing" and "Storage and winter care" are the same section to a human and unrelated to this tool. Expect some genuine topics to appear twice in the gaps list — skim it before treating an entry as whitespace.
 
 **Consensus needs a real corpus.** A topic on a single page is never table stakes regardless of how few competitors you supply, but with two or three competitors "most of them" is a weak claim. Four to eight gives the split meaning.
